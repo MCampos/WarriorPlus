@@ -35,11 +35,13 @@ jobs:
           mkdir -p _site
           cp index.html _site/index.html
 
-      # Requires Pages to be switched on once, by hand, under
-      # Settings -> Pages -> Build and deployment -> Source: GitHub Actions.
-      # The workflow token is not permitted to create the Pages site itself.
       - name: Configure Pages
         uses: actions/configure-pages@v5
+        with:
+          # Creates the Pages site on the first run. This is refused while the
+          # repository is private, where Pages needs a paid plan; on a public
+          # repository the workflow token can create it.
+          enablement: true
 
       - name: Upload the site artifact
         uses: actions/upload-pages-artifact@v3
