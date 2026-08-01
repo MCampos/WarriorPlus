@@ -1,0 +1,824 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, user-scalable=no" />
+<title>Lane Runner — Multiplier Gates</title>
+<style>
+  * { box-sizing: border-box; }
+  html, body {
+    height: 100%;
+    margin: 0;
+  }
+  body {
+    background: #0b0f17;
+    background-image:
+      radial-gradient(1200px 600px at 50% -10%, #1b2540 0%, rgba(11,15,23,0) 60%),
+      radial-gradient(800px 400px at 50% 110%, #16203a 0%, rgba(11,15,23,0) 60%);
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 10px;
+    font-family: "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+    color: #8fa3c8;
+    overflow: hidden;
+    user-select: none;
+    -webkit-user-select: none;
+    -webkit-tap-highlight-color: transparent;
+  }
+  #wrap {
+    position: relative;
+    height: min(92vh, 860px);
+    aspect-ratio: 480 / 800;
+    max-width: 96vw;
+  }
+  canvas {
+    display: block;
+    width: 100%;
+    height: 100%;
+    border-radius: 14px;
+    background: #0d1220;
+    box-shadow:
+      0 0 0 1px rgba(120, 160, 255, 0.16),
+      0 24px 70px rgba(0, 0, 0, 0.7);
+    cursor: pointer;
+    touch-action: none;
+  }
+  #hint {
+    font-size: 13px;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+    opacity: 0.75;
+  }
+  #hint b { color: #cfe0ff; font-weight: 600; }
+</style>
+</head>
+<body>
+  <div id="wrap">
+    <canvas id="game" width="480" height="800"></canvas>
+  </div>
+  <div id="hint"><b>&larr;</b> / <b>&rarr;</b> or <b>A</b> / <b>D</b> to switch lanes &nbsp;•&nbsp; click canvas to restart</div>
+
+<script>
+(function () {
+  "use strict";
+
+  // ---------------------------------------------------------------------
+  // Canvas / constants
+  // ---------------------------------------------------------------------
+  var canvas = document.getElementById("game");
+  var ctx = canvas.getContext("2d");
+
+  var W = 480;              // logical width
+  var H = 800;              // logical height
+  var LANES = 3;
+  var LANE_W = W / LANES;
+
+  var PLAYER_R = 26;
+  var PLAYER_Y = H - 96;
+
+  var GATE_H = 74;
+  var ENEMY_W = LANE_W * 0.62;
+  var ENEMY_H = 62;
+
+  var BULLET_W = 5;
+  var BULLET_H = 20;
+  var BULLET_SPEED = 900;   // px / sec, upward
+
+  var BASE_SPEED = 150;     // world scroll speed at start (px / sec)
+  var MAX_SPEED = 340;
+  var SPEED_GROWTH = 5.5;   // px/sec added per second survived
+
+  var MAX_COUNT = 99999;
+
+  // Support HiDPI screens without changing the logical coordinate system.
+  function setupHiDPI() {
+    var dpr = window.devicePixelRatio || 1;
+    canvas.width = Math.round(W * dpr);
+    canvas.height = Math.round(H * dpr);
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.textBaseline = "middle";
+    ctx.textAlign = "center";
+  }
+  setupHiDPI();
+  window.addEventListener("resize", setupHiDPI);
+
+  function laneCenter(i) { return LANE_W * (i + 0.5); }
+  function clamp(v, lo, hi) { return v < lo ? lo : (v > hi ? hi : v); }
+  function rand(a, b) { return a + Math.random() * (b - a); }
+  function randInt(a, b) { return Math.floor(rand(a, b + 1)); }
+  function pick(arr) { return arr[randInt(0, arr.length - 1)]; }
+
+  // ---------------------------------------------------------------------
+  // Game state
+  // ---------------------------------------------------------------------
+  var state = null;
+
+  function newState() {
+    return {
+      running: true,
+      gameOver: false,
+      time: 0,              // seconds survived
+      score: 0,
+      kills: 0,
+      best: state ? state.best : 0,
+
+      lane: 1,              // target lane index
+      px: laneCenter(1),    // smoothed player x
+      count: 1,             // the squad counter
+
+      fireTimer: 0,
+      spawnTimer: 0.6,
+      scrollY: 0,           // for the moving lane stripes
+
+      gates: [],
+      enemies: [],
+      bullets: [],
+      particles: [],
+      floaters: [],         // rising "+10" style text feedback
+
+      shake: 0,
+      flash: 0,
+      restartLock: 0        // stops the death-click from instantly restarting
+    };
+  }
+
+  // Derived stats -------------------------------------------------------
+  function fireInterval(count) {
+    // Shots per second grows with the squad size, then plateaus.
+    var rate = 3.2 + Math.pow(count, 0.62) * 1.25;
+    return 1 / clamp(rate, 3.2, 34);
+  }
+
+  function streamCount(count) {
+    if (count >= 400) return 5;
+    if (count >= 150) return 4;
+    if (count >= 45) return 3;
+    if (count >= 12) return 2;
+    return 1;
+  }
+
+  function bulletDamage(count) {
+    return 1 + Math.floor(count / 120);
+  }
+
+  function worldSpeed() {
+    return Math.min(MAX_SPEED, BASE_SPEED + state.time * SPEED_GROWTH);
+  }
+
+  // ---------------------------------------------------------------------
+  // Spawning
+  // ---------------------------------------------------------------------
+  function makeGateOp() {
+    var r = Math.random();
+    if (r < 0.34) return { kind: "add", value: pick([5, 8, 10, 12, 15, 20, 25]) };
+    if (r < 0.60) return { kind: "mul", value: pick([2, 2, 2, 3]) };
+    if (r < 0.82) return { kind: "sub", value: pick([5, 10, 15, 20]) };
+    return { kind: "div", value: 2 };
+  }
+
+  function opLabel(op) {
+    if (op.kind === "add") return "+" + op.value;
+    if (op.kind === "sub") return "-" + op.value;
+    if (op.kind === "mul") return "×" + op.value;
+    return "÷" + op.value;
+  }
+
+  function opIsGood(op) { return op.kind === "add" || op.kind === "mul"; }
+
+  function applyOp(count, op) {
+    var n = count;
+    if (op.kind === "add") n = count + op.value;
+    else if (op.kind === "sub") n = count - op.value;
+    else if (op.kind === "mul") n = count * op.value;
+    else n = Math.floor(count / op.value);
+    return clamp(Math.floor(n), 0, MAX_COUNT);
+  }
+
+  function spawnGateRow() {
+    // Every lane gets a gate so the player always makes a choice,
+    // and at least one of them is guaranteed to be a good one.
+    var ops = [];
+    var used = {};
+    var i, op, tries;
+    for (i = 0; i < LANES; i++) {
+      tries = 0;
+      do { op = makeGateOp(); tries++; } while (used[opLabel(op)] && tries < 20);
+      used[opLabel(op)] = true;
+      ops.push(op);
+    }
+    var anyGood = false;
+    for (i = 0; i < LANES; i++) if (opIsGood(ops[i])) anyGood = true;
+    if (!anyGood) ops[randInt(0, LANES - 1)] = { kind: "mul", value: 2 };
+
+    for (i = 0; i < LANES; i++) {
+      state.gates.push({
+        lane: i,
+        y: -GATE_H,
+        op: ops[i],
+        taken: false,
+        pop: 0
+      });
+    }
+  }
+
+  function enemyHp() {
+    var base = 3 + state.time * 1.35;
+    return Math.max(2, Math.round(base * rand(0.65, 1.5)));
+  }
+
+  function spawnEnemyRow() {
+    var lanes = [0, 1, 2];
+    // Shuffle, then take 1-2 lanes so there is always an open path.
+    for (var s = lanes.length - 1; s > 0; s--) {
+      var j = randInt(0, s);
+      var t = lanes[s]; lanes[s] = lanes[j]; lanes[j] = t;
+    }
+    var n = state.time > 12 && Math.random() < 0.5 ? 2 : 1;
+    for (var i = 0; i < n; i++) {
+      state.enemies.push({
+        lane: lanes[i],
+        y: -ENEMY_H - i * 4,
+        hp: enemyHp(),
+        maxHp: 0,
+        hit: 0,
+        dead: false
+      });
+      var e = state.enemies[state.enemies.length - 1];
+      e.maxHp = e.hp;
+    }
+  }
+
+  function spawnWave() {
+    // Alternate-ish between gate rows and enemy rows.
+    if (Math.random() < 0.42) spawnGateRow();
+    else spawnEnemyRow();
+
+    var gap = clamp(1.45 - state.time * 0.012, 0.62, 1.45);
+    state.spawnTimer = gap * rand(0.85, 1.2);
+  }
+
+  // ---------------------------------------------------------------------
+  // Effects
+  // ---------------------------------------------------------------------
+  function burst(x, y, color, n, power) {
+    for (var i = 0; i < n; i++) {
+      var a = rand(0, Math.PI * 2);
+      var sp = rand(40, 220) * (power || 1);
+      state.particles.push({
+        x: x, y: y,
+        vx: Math.cos(a) * sp,
+        vy: Math.sin(a) * sp,
+        life: rand(0.25, 0.6),
+        age: 0,
+        size: rand(2, 4.5),
+        color: color
+      });
+    }
+  }
+
+  function floatText(x, y, text, color) {
+    state.floaters.push({ x: x, y: y, text: text, color: color, age: 0, life: 0.9 });
+  }
+
+  // ---------------------------------------------------------------------
+  // Input
+  // ---------------------------------------------------------------------
+  function moveLane(dir) {
+    if (!state.running) return;
+    state.lane = clamp(state.lane + dir, 0, LANES - 1);
+  }
+
+  window.addEventListener("keydown", function (e) {
+    var k = e.key;
+    if (k === "ArrowLeft" || k === "a" || k === "A") { moveLane(-1); e.preventDefault(); }
+    else if (k === "ArrowRight" || k === "d" || k === "D") { moveLane(1); e.preventDefault(); }
+    else if (k === " " || k === "Enter") {
+      if (state.gameOver && state.restartLock <= 0) restart();
+      e.preventDefault();
+    }
+  }, { passive: false });
+
+  function handlePointer(e) {
+    if (state.gameOver) {
+      if (state.restartLock <= 0) restart();
+      return;
+    }
+    // Bonus: tap the left/right half of the board to steer on touch devices.
+    var rect = canvas.getBoundingClientRect();
+    var cx = (e.touches ? e.touches[0].clientX : e.clientX) - rect.left;
+    moveLane(cx < rect.width / 2 ? -1 : 1);
+  }
+
+  canvas.addEventListener("mousedown", handlePointer);
+  canvas.addEventListener("touchstart", function (e) {
+    handlePointer(e);
+    e.preventDefault();
+  }, { passive: false });
+
+  function restart() {
+    state = newState();
+  }
+
+  // ---------------------------------------------------------------------
+  // Update
+  // ---------------------------------------------------------------------
+  function update(dt) {
+    // Timers that keep ticking on the game-over screen.
+    if (state.restartLock > 0) state.restartLock -= dt;
+    if (state.shake > 0) state.shake = Math.max(0, state.shake - dt * 3.2);
+    if (state.flash > 0) state.flash = Math.max(0, state.flash - dt * 2.6);
+    updateParticles(dt);
+    updateFloaters(dt);
+
+    if (!state.running) return;
+
+    state.time += dt;
+    var speed = worldSpeed();
+    state.scrollY = (state.scrollY + speed * dt) % 80;
+    state.score += speed * dt * 0.05;
+
+    // Player horizontal easing toward the target lane.
+    var targetX = laneCenter(state.lane);
+    var k = 1 - Math.pow(0.0006, dt);
+    state.px += (targetX - state.px) * k;
+
+    updateGates(dt, speed);
+    updateEnemies(dt, speed);
+    updateBullets(dt);
+    updateFiring(dt);
+
+    state.spawnTimer -= dt;
+    if (state.spawnTimer <= 0) spawnWave();
+  }
+
+  function updateFiring(dt) {
+    if (state.count <= 0) return;
+    state.fireTimer -= dt;
+    var interval = fireInterval(state.count);
+    var guard = 0;
+    while (state.fireTimer <= 0 && guard++ < 8) {
+      state.fireTimer += interval;
+      fireVolley();
+    }
+  }
+
+  function fireVolley() {
+    var n = streamCount(state.count);
+    var spread = PLAYER_R * 1.15;
+    var dmg = bulletDamage(state.count);
+    for (var i = 0; i < n; i++) {
+      var t = n === 1 ? 0 : (i / (n - 1)) * 2 - 1; // -1 .. 1
+      state.bullets.push({
+        x: state.px + t * spread,
+        y: PLAYER_Y - PLAYER_R,
+        dmg: dmg
+      });
+    }
+  }
+
+  function updateBullets(dt) {
+    for (var i = state.bullets.length - 1; i >= 0; i--) {
+      var b = state.bullets[i];
+      b.y -= BULLET_SPEED * dt;
+      if (b.y + BULLET_H < 0) { state.bullets.splice(i, 1); continue; }
+
+      // Bullet vs enemy (AABB).
+      for (var j = 0; j < state.enemies.length; j++) {
+        var e = state.enemies[j];
+        if (e.dead) continue;
+        var ex = laneCenter(e.lane);
+        if (Math.abs(b.x - ex) > ENEMY_W / 2 + BULLET_W / 2) continue;
+        if (b.y > e.y + ENEMY_H || b.y + BULLET_H < e.y) continue;
+
+        e.hp -= b.dmg;
+        e.hit = 1;
+        burst(b.x, e.y + ENEMY_H, "#ff9a6b", 3, 0.5);
+        if (e.hp <= 0) killEnemy(e);
+        state.bullets.splice(i, 1);
+        break;
+      }
+    }
+  }
+
+  function killEnemy(e) {
+    e.dead = true;
+    state.kills++;
+    state.score += 25 + e.maxHp * 2;
+    burst(laneCenter(e.lane), e.y + ENEMY_H / 2, "#ff5566", 22, 1.1);
+    state.shake = Math.min(1, state.shake + 0.35);
+  }
+
+  function updateGates(dt, speed) {
+    for (var i = state.gates.length - 1; i >= 0; i--) {
+      var g = state.gates[i];
+      g.y += speed * dt;
+      if (g.pop > 0) g.pop = Math.max(0, g.pop - dt * 3);
+
+      if (!g.taken) {
+        var gx = laneCenter(g.lane);
+        // Strictly narrower than half a lane so a mid-transit player can
+        // never claim two neighbouring gates in the same row.
+        var overlapX = Math.abs(state.px - gx) < LANE_W * 0.42;
+        var overlapY = PLAYER_Y + PLAYER_R > g.y && PLAYER_Y - PLAYER_R < g.y + GATE_H;
+        if (overlapX && overlapY) takeGate(g);
+      }
+
+      if (g.y > H + GATE_H) state.gates.splice(i, 1);
+    }
+  }
+
+  function takeGate(g) {
+    g.taken = true;
+    g.pop = 1;
+    var before = state.count;
+    state.count = applyOp(state.count, g.op);
+    var good = state.count >= before;
+    var color = good ? "#63f5a6" : "#ff6b8a";
+
+    floatText(state.px, PLAYER_Y - PLAYER_R - 18, opLabel(g.op), color);
+    burst(state.px, PLAYER_Y, color, 18, 1);
+    state.flash = Math.max(state.flash, good ? 0.45 : 0.6);
+    state.shake = Math.min(1, state.shake + 0.25);
+
+    if (state.count <= 0) {
+      state.count = 0;
+      endGame();
+    }
+  }
+
+  function updateEnemies(dt, speed) {
+    for (var i = state.enemies.length - 1; i >= 0; i--) {
+      var e = state.enemies[i];
+      if (e.dead) { state.enemies.splice(i, 1); continue; }
+
+      // Enemies slide a little faster than the world scrolls.
+      e.y += (speed * 1.12) * dt;
+      if (e.hit > 0) e.hit = Math.max(0, e.hit - dt * 6);
+
+      var ex = laneCenter(e.lane);
+
+      // Enemy crashes into the squad.
+      var dx = Math.abs(state.px - ex);
+      var overlapX = dx < ENEMY_W / 2 + PLAYER_R * 0.8;
+      var overlapY = PLAYER_Y + PLAYER_R > e.y && PLAYER_Y - PLAYER_R < e.y + ENEMY_H;
+      if (overlapX && overlapY) {
+        state.count = clamp(state.count - e.hp, 0, MAX_COUNT);
+        floatText(state.px, PLAYER_Y - PLAYER_R - 18, "-" + e.hp, "#ff6b8a");
+        burst(state.px, PLAYER_Y, "#ff5566", 26, 1.2);
+        state.flash = 0.8;
+        state.shake = 1;
+        killEnemy(e);
+        state.enemies.splice(i, 1);
+        if (state.count <= 0) { state.count = 0; endGame(); }
+        continue;
+      }
+
+      // Enemy reached the bottom of the screen -> game over.
+      if (e.y + ENEMY_H >= H) {
+        burst(ex, H - 10, "#ff5566", 30, 1.3);
+        state.shake = 1;
+        state.flash = 0.9;
+        state.enemies.splice(i, 1);
+        endGame();
+      }
+    }
+  }
+
+  function endGame() {
+    if (state.gameOver) return;
+    state.gameOver = true;
+    state.running = false;
+    state.restartLock = 0.6;
+    state.best = Math.max(state.best, Math.floor(state.score));
+  }
+
+  function updateParticles(dt) {
+    for (var i = state.particles.length - 1; i >= 0; i--) {
+      var p = state.particles[i];
+      p.age += dt;
+      if (p.age >= p.life) { state.particles.splice(i, 1); continue; }
+      p.x += p.vx * dt;
+      p.y += p.vy * dt;
+      p.vy += 420 * dt;
+      p.vx *= 0.98;
+    }
+  }
+
+  function updateFloaters(dt) {
+    for (var i = state.floaters.length - 1; i >= 0; i--) {
+      var f = state.floaters[i];
+      f.age += dt;
+      if (f.age >= f.life) { state.floaters.splice(i, 1); continue; }
+      f.y -= 42 * dt;
+    }
+  }
+
+  // ---------------------------------------------------------------------
+  // Rendering
+  // ---------------------------------------------------------------------
+  function draw() {
+    ctx.save();
+
+    if (state.shake > 0) {
+      var s = state.shake * state.shake * 8;
+      ctx.translate(rand(-s, s), rand(-s, s));
+    }
+
+    drawTrack();
+    drawGates();
+    drawEnemies();
+    drawBullets();
+    drawPlayer();
+    drawParticles();
+    drawFloaters();
+
+    ctx.restore();
+
+    drawHUD();
+    if (state.flash > 0) {
+      ctx.fillStyle = "rgba(255,255,255," + (state.flash * 0.14).toFixed(3) + ")";
+      ctx.fillRect(0, 0, W, H);
+    }
+    if (state.gameOver) drawGameOver();
+  }
+
+  function drawTrack() {
+    // Background road.
+    var g = ctx.createLinearGradient(0, 0, 0, H);
+    g.addColorStop(0, "#0a0f1c");
+    g.addColorStop(0.55, "#111a2e");
+    g.addColorStop(1, "#0a0f1c");
+    ctx.fillStyle = g;
+    ctx.fillRect(0, 0, W, H);
+
+    // Alternating lane tint.
+    for (var i = 0; i < LANES; i++) {
+      ctx.fillStyle = i % 2 === 0 ? "rgba(255,255,255,0.012)" : "rgba(255,255,255,0.028)";
+      ctx.fillRect(i * LANE_W, 0, LANE_W, H);
+    }
+
+    // Scrolling dashes on the lane dividers.
+    ctx.strokeStyle = "rgba(140,180,255,0.22)";
+    ctx.lineWidth = 2;
+    ctx.setLineDash([26, 54]);
+    ctx.lineDashOffset = -state.scrollY;
+    for (var d = 1; d < LANES; d++) {
+      ctx.beginPath();
+      ctx.moveTo(d * LANE_W, 0);
+      ctx.lineTo(d * LANE_W, H);
+      ctx.stroke();
+    }
+    ctx.setLineDash([]);
+
+    // Bottom danger line.
+    ctx.fillStyle = "rgba(255,70,90,0.13)";
+    ctx.fillRect(0, H - 6, W, 6);
+    ctx.fillStyle = "rgba(255,70,90,0.5)";
+    ctx.fillRect(0, H - 6, W, 2);
+  }
+
+  function roundRect(x, y, w, h, r) {
+    ctx.beginPath();
+    ctx.moveTo(x + r, y);
+    ctx.lineTo(x + w - r, y);
+    ctx.quadraticCurveTo(x + w, y, x + w, y + r);
+    ctx.lineTo(x + w, y + h - r);
+    ctx.quadraticCurveTo(x + w, y + h, x + w - r, y + h);
+    ctx.lineTo(x + r, y + h);
+    ctx.quadraticCurveTo(x, y + h, x, y + h - r);
+    ctx.lineTo(x, y + r);
+    ctx.quadraticCurveTo(x, y, x + r, y);
+    ctx.closePath();
+  }
+
+  function drawGates() {
+    for (var i = 0; i < state.gates.length; i++) {
+      var g = state.gates[i];
+      var good = opIsGood(g.op);
+      var x = g.lane * LANE_W + 5;
+      var w = LANE_W - 10;
+      var alpha = g.taken ? 0.22 : 1;
+
+      ctx.save();
+      ctx.globalAlpha = alpha;
+
+      var fill = ctx.createLinearGradient(0, g.y, 0, g.y + GATE_H);
+      if (good) {
+        fill.addColorStop(0, "rgba(46,220,140,0.34)");
+        fill.addColorStop(1, "rgba(46,220,140,0.10)");
+      } else {
+        fill.addColorStop(0, "rgba(255,80,120,0.32)");
+        fill.addColorStop(1, "rgba(255,80,120,0.09)");
+      }
+      ctx.fillStyle = fill;
+      roundRect(x, g.y, w, GATE_H, 10);
+      ctx.fill();
+
+      ctx.lineWidth = 2;
+      ctx.strokeStyle = good ? "rgba(90,255,180,0.85)" : "rgba(255,110,150,0.85)";
+      ctx.stroke();
+
+      ctx.shadowColor = good ? "rgba(90,255,180,0.9)" : "rgba(255,110,150,0.9)";
+      ctx.shadowBlur = 16;
+      ctx.fillStyle = "#ffffff";
+      ctx.font = "700 34px 'Segoe UI', Roboto, Arial, sans-serif";
+      ctx.fillText(opLabel(g.op), x + w / 2, g.y + GATE_H / 2 + 1);
+      ctx.restore();
+    }
+  }
+
+  function drawEnemies() {
+    for (var i = 0; i < state.enemies.length; i++) {
+      var e = state.enemies[i];
+      var cx = laneCenter(e.lane);
+      var x = cx - ENEMY_W / 2;
+
+      ctx.save();
+      var fill = ctx.createLinearGradient(0, e.y, 0, e.y + ENEMY_H);
+      fill.addColorStop(0, "#ff4d63");
+      fill.addColorStop(1, "#a3162e");
+      ctx.fillStyle = fill;
+      ctx.shadowColor = "rgba(255,60,90,0.55)";
+      ctx.shadowBlur = 18;
+      roundRect(x, e.y, ENEMY_W, ENEMY_H, 8);
+      ctx.fill();
+      ctx.shadowBlur = 0;
+
+      ctx.lineWidth = 2;
+      ctx.strokeStyle = "rgba(255,190,200,0.75)";
+      ctx.stroke();
+
+      if (e.hit > 0) {
+        ctx.fillStyle = "rgba(255,255,255," + (e.hit * 0.55).toFixed(3) + ")";
+        roundRect(x, e.y, ENEMY_W, ENEMY_H, 8);
+        ctx.fill();
+      }
+
+      // HP bar.
+      var frac = clamp(e.hp / e.maxHp, 0, 1);
+      ctx.fillStyle = "rgba(0,0,0,0.45)";
+      ctx.fillRect(x + 8, e.y + ENEMY_H - 10, ENEMY_W - 16, 4);
+      ctx.fillStyle = "#ffd166";
+      ctx.fillRect(x + 8, e.y + ENEMY_H - 10, (ENEMY_W - 16) * frac, 4);
+
+      ctx.fillStyle = "#ffffff";
+      ctx.font = "700 26px 'Segoe UI', Roboto, Arial, sans-serif";
+      ctx.fillText(String(Math.max(0, e.hp)), cx, e.y + ENEMY_H / 2 - 4);
+      ctx.restore();
+    }
+  }
+
+  function drawBullets() {
+    ctx.save();
+    ctx.shadowColor = "rgba(120,200,255,0.9)";
+    ctx.shadowBlur = 10;
+    for (var i = 0; i < state.bullets.length; i++) {
+      var b = state.bullets[i];
+      var grd = ctx.createLinearGradient(0, b.y, 0, b.y + BULLET_H);
+      grd.addColorStop(0, "#eaf6ff");
+      grd.addColorStop(1, "rgba(90,170,255,0.15)");
+      ctx.fillStyle = grd;
+      ctx.fillRect(b.x - BULLET_W / 2, b.y, BULLET_W, BULLET_H);
+    }
+    ctx.restore();
+  }
+
+  function drawPlayer() {
+    var x = state.px;
+    var y = PLAYER_Y;
+
+    ctx.save();
+
+    // Muzzle glow beam.
+    var beam = ctx.createLinearGradient(0, y - 220, 0, y);
+    beam.addColorStop(0, "rgba(90,170,255,0)");
+    beam.addColorStop(1, "rgba(90,170,255,0.10)");
+    ctx.fillStyle = beam;
+    ctx.fillRect(x - PLAYER_R, y - 220, PLAYER_R * 2, 220);
+
+    // Body.
+    var grd = ctx.createRadialGradient(x - 8, y - 10, 4, x, y, PLAYER_R + 6);
+    grd.addColorStop(0, "#9fd4ff");
+    grd.addColorStop(0.55, "#3d8bff");
+    grd.addColorStop(1, "#17439c");
+    ctx.fillStyle = grd;
+    ctx.shadowColor = "rgba(70,140,255,0.8)";
+    ctx.shadowBlur = 24;
+    ctx.beginPath();
+    ctx.arc(x, y, PLAYER_R, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.shadowBlur = 0;
+
+    ctx.lineWidth = 3;
+    ctx.strokeStyle = "rgba(220,240,255,0.9)";
+    ctx.stroke();
+
+    // Counter.
+    var label = String(state.count);
+    var size = label.length >= 5 ? 17 : label.length >= 4 ? 20 : label.length >= 3 ? 24 : 27;
+    ctx.fillStyle = "#ffffff";
+    ctx.font = "800 " + size + "px 'Segoe UI', Roboto, Arial, sans-serif";
+    ctx.fillText(label, x, y + 1);
+    ctx.restore();
+  }
+
+  function drawParticles() {
+    for (var i = 0; i < state.particles.length; i++) {
+      var p = state.particles[i];
+      var a = 1 - p.age / p.life;
+      ctx.globalAlpha = a;
+      ctx.fillStyle = p.color;
+      ctx.fillRect(p.x - p.size / 2, p.y - p.size / 2, p.size, p.size);
+    }
+    ctx.globalAlpha = 1;
+  }
+
+  function drawFloaters() {
+    for (var i = 0; i < state.floaters.length; i++) {
+      var f = state.floaters[i];
+      var a = 1 - f.age / f.life;
+      ctx.save();
+      ctx.globalAlpha = a;
+      ctx.fillStyle = f.color;
+      ctx.font = "800 30px 'Segoe UI', Roboto, Arial, sans-serif";
+      ctx.shadowColor = "rgba(0,0,0,0.6)";
+      ctx.shadowBlur = 8;
+      ctx.fillText(f.text, f.x, f.y);
+      ctx.restore();
+    }
+  }
+
+  function drawHUD() {
+    ctx.save();
+    ctx.textAlign = "left";
+    ctx.fillStyle = "rgba(200,220,255,0.92)";
+    ctx.font = "700 20px 'Segoe UI', Roboto, Arial, sans-serif";
+    ctx.fillText("SCORE " + Math.floor(state.score), 16, 28);
+
+    ctx.font = "600 14px 'Segoe UI', Roboto, Arial, sans-serif";
+    ctx.fillStyle = "rgba(160,190,235,0.8)";
+    ctx.fillText("KILLS " + state.kills, 16, 52);
+
+    ctx.textAlign = "right";
+    var shots = (1 / fireInterval(state.count));
+    ctx.fillStyle = "rgba(200,220,255,0.92)";
+    ctx.font = "700 18px 'Segoe UI', Roboto, Arial, sans-serif";
+    ctx.fillText("SQUAD " + state.count, W - 16, 28);
+    ctx.font = "600 14px 'Segoe UI', Roboto, Arial, sans-serif";
+    ctx.fillStyle = "rgba(160,190,235,0.8)";
+    ctx.fillText("FIRE RATE " + shots.toFixed(1) + "/s ×" + streamCount(state.count), W - 16, 52);
+    ctx.restore();
+  }
+
+  function drawGameOver() {
+    ctx.save();
+    ctx.fillStyle = "rgba(6,9,16,0.78)";
+    ctx.fillRect(0, 0, W, H);
+
+    ctx.fillStyle = "#ff5f7a";
+    ctx.font = "800 56px 'Segoe UI', Roboto, Arial, sans-serif";
+    ctx.shadowColor = "rgba(255,60,90,0.6)";
+    ctx.shadowBlur = 22;
+    ctx.fillText("GAME OVER", W / 2, H / 2 - 60);
+    ctx.shadowBlur = 0;
+
+    ctx.fillStyle = "#dce8ff";
+    ctx.font = "700 26px 'Segoe UI', Roboto, Arial, sans-serif";
+    ctx.fillText("Score " + Math.floor(state.score), W / 2, H / 2 + 4);
+
+    ctx.fillStyle = "rgba(190,210,245,0.8)";
+    ctx.font = "600 18px 'Segoe UI', Roboto, Arial, sans-serif";
+    ctx.fillText("Best " + state.best + "   •   Kills " + state.kills, W / 2, H / 2 + 38);
+
+    var pulse = 0.62 + 0.38 * Math.sin(performance.now() / 260);
+    ctx.globalAlpha = pulse;
+    ctx.fillStyle = "#8fd0ff";
+    ctx.font = "700 20px 'Segoe UI', Roboto, Arial, sans-serif";
+    ctx.fillText("Click to restart", W / 2, H / 2 + 96);
+    ctx.restore();
+  }
+
+  // ---------------------------------------------------------------------
+  // Main loop
+  // ---------------------------------------------------------------------
+  var last = 0;
+
+  function frame(now) {
+    if (!last) last = now;
+    var dt = Math.min(0.05, (now - last) / 1000);
+    last = now;
+
+    update(dt);
+    draw();
+
+    requestAnimationFrame(frame);
+  }
+
+  restart();
+  requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>
