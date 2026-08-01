@@ -44,6 +44,12 @@
       0 24px 70px rgba(0, 0, 0, 0.7);
     cursor: pointer;
     touch-action: none;
+    outline: none;
+  }
+  canvas:focus-visible {
+    box-shadow:
+      0 0 0 2px #8fd0ff,
+      0 24px 70px rgba(0, 0, 0, 0.7);
   }
   #hint {
     font-size: 13px;
@@ -56,7 +62,7 @@
 </head>
 <body>
   <div id="wrap">
-    <canvas id="game" width="480" height="800"></canvas>
+    <canvas id="game" width="480" height="800" tabindex="0" aria-label="Lane runner game board"></canvas>
   </div>
   <div id="hint"><b>&larr;</b> / <b>&rarr;</b> or <b>A</b> / <b>D</b> to switch lanes &nbsp;•&nbsp; click canvas to restart</div>
 
@@ -90,7 +96,7 @@
   var MAX_SPEED = 340;
   var SPEED_GROWTH = 5.5;   // px/sec added per second survived
 
-  var MAX_COUNT = 99999;
+  var MAX_COUNT = 9999999;
 
   // Support HiDPI screens without changing the logical coordinate system.
   function setupHiDPI() {
@@ -106,6 +112,15 @@
 
   function laneCenter(i) { return LANE_W * (i + 0.5); }
   function clamp(v, lo, hi) { return v < lo ? lo : (v > hi ? hi : v); }
+
+  // Counts compound fast through the x2 gates, so keep big numbers readable
+  // inside the circle and the enemy blocks.
+  function fmt(n) {
+    if (n < 10000) return String(n);
+    if (n < 1000000) return (n / 1000).toFixed(n < 100000 ? 1 : 0) + "K";
+    return (n / 1000000).toFixed(1) + "M";
+  }
+
   function rand(a, b) { return a + Math.random() * (b - a); }
   function randInt(a, b) { return Math.floor(rand(a, b + 1)); }
   function pick(arr) { return arr[randInt(0, arr.length - 1)]; }
@@ -130,6 +145,7 @@
 
       fireTimer: 0,
       spawnTimer: 0.6,
+      waves: 0,             // waves spawned so far; the first is always gates
       scrollY: 0,           // for the moving lane stripes
 
       gates: [],
@@ -161,6 +177,11 @@
 
   function bulletDamage(count) {
     return 1 + Math.floor(count / 120);
+  }
+
+  // Damage the squad puts out per second with every stream on target.
+  function playerDps(count) {
+    return (1 / fireInterval(count)) * streamCount(count) * bulletDamage(count);
   }
 
   function worldSpeed() {
@@ -223,9 +244,27 @@
     }
   }
 
-  function enemyHp() {
-    var base = 3 + state.time * 1.35;
-    return Math.max(2, Math.round(base * rand(0.65, 1.5)));
+  // Enemies are sized against the squad's current firepower rather than the
+  // clock, expressed as "how many seconds of sustained fire to clear one".
+  // A small squad meets enemies it melts in half a second; a grown squad
+  // meets enemies that take a couple of seconds and demand good lane choices.
+  function enemyToughness() {
+    var growth = Math.log(1 + state.count) / Math.log(1 + 250); // 0 at squad 1
+    var pressure = Math.min(0.4, state.time * 0.005);           // slow ramp
+    var secs = 0.42 + clamp(growth, 0, 1) * 1.25 + pressure;    // ~0.42s .. ~2.1s
+
+    // Never ask for more sustained fire than the lane actually allows: as the
+    // world speeds up an enemy crosses the screen faster, so cap the demand at
+    // a share of its travel time and leave slack for dodging and gate grabs.
+    var travel = (H + ENEMY_H) / (worldSpeed() * 1.12);
+    return Math.min(secs, travel * 0.55);
+  }
+
+  // `share` splits the row's budget when several enemies land together —
+  // the squad can only point its guns down one lane at a time.
+  function enemyHp(share) {
+    var hp = playerDps(state.count) * enemyToughness() * share * rand(0.8, 1.2);
+    return Math.max(2, Math.round(hp));
   }
 
   function spawnEnemyRow() {
@@ -235,12 +274,14 @@
       var j = randInt(0, s);
       var t = lanes[s]; lanes[s] = lanes[j]; lanes[j] = t;
     }
-    var n = state.time > 12 && Math.random() < 0.5 ? 2 : 1;
+    var crowded = state.count >= 20 && state.time > 10;
+    var n = crowded && Math.random() < 0.5 ? 2 : 1;
+    var share = 1 / n;
     for (var i = 0; i < n; i++) {
       state.enemies.push({
         lane: lanes[i],
         y: -ENEMY_H - i * 4,
-        hp: enemyHp(),
+        hp: enemyHp(share),
         maxHp: 0,
         hit: 0,
         dead: false
@@ -251,9 +292,11 @@
   }
 
   function spawnWave() {
-    // Alternate-ish between gate rows and enemy rows.
-    if (Math.random() < 0.42) spawnGateRow();
+    // Open with a gate row so the squad gets a boost before the first fight,
+    // then alternate-ish between gate rows and enemy rows.
+    if (state.waves === 0 || Math.random() < 0.42) spawnGateRow();
     else spawnEnemyRow();
+    state.waves++;
 
     var gap = clamp(1.45 - state.time * 0.012, 0.62, 1.45);
     state.spawnTimer = gap * rand(0.85, 1.2);
@@ -290,7 +333,7 @@
     state.lane = clamp(state.lane + dir, 0, LANES - 1);
   }
 
-  window.addEventListener("keydown", function (e) {
+  function onKeyDown(e) {
     var k = e.key;
     if (k === "ArrowLeft" || k === "a" || k === "A") { moveLane(-1); e.preventDefault(); }
     else if (k === "ArrowRight" || k === "d" || k === "D") { moveLane(1); e.preventDefault(); }
@@ -298,9 +341,16 @@
       if (state.gameOver && state.restartLock <= 0) restart();
       e.preventDefault();
     }
-  }, { passive: false });
+  }
+
+  // One listener on the window — key events from the focused canvas bubble up.
+  // The canvas is focusable and takes focus on load and on click so the game
+  // still receives keys when the page is embedded in a frame.
+  window.addEventListener("keydown", onKeyDown, { passive: false });
+  canvas.focus();
 
   function handlePointer(e) {
+    canvas.focus();
     if (state.gameOver) {
       if (state.restartLock <= 0) restart();
       return;
@@ -665,7 +715,7 @@
 
       ctx.fillStyle = "#ffffff";
       ctx.font = "700 26px 'Segoe UI', Roboto, Arial, sans-serif";
-      ctx.fillText(String(Math.max(0, e.hp)), cx, e.y + ENEMY_H / 2 - 4);
+      ctx.fillText(fmt(Math.max(0, e.hp)), cx, e.y + ENEMY_H / 2 - 4);
       ctx.restore();
     }
   }
@@ -716,7 +766,7 @@
     ctx.stroke();
 
     // Counter.
-    var label = String(state.count);
+    var label = fmt(state.count);
     var size = label.length >= 5 ? 17 : label.length >= 4 ? 20 : label.length >= 3 ? 24 : 27;
     ctx.fillStyle = "#ffffff";
     ctx.font = "800 " + size + "px 'Segoe UI', Roboto, Arial, sans-serif";
@@ -765,7 +815,7 @@
     var shots = (1 / fireInterval(state.count));
     ctx.fillStyle = "rgba(200,220,255,0.92)";
     ctx.font = "700 18px 'Segoe UI', Roboto, Arial, sans-serif";
-    ctx.fillText("SQUAD " + state.count, W - 16, 28);
+    ctx.fillText("SQUAD " + fmt(state.count), W - 16, 28);
     ctx.font = "600 14px 'Segoe UI', Roboto, Arial, sans-serif";
     ctx.fillStyle = "rgba(160,190,235,0.8)";
     ctx.fillText("FIRE RATE " + shots.toFixed(1) + "/s ×" + streamCount(state.count), W - 16, 52);
