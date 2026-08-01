@@ -88,8 +88,8 @@
   var ENEMY_W = LANE_W * 0.62;
   var ENEMY_H = 62;
 
-  var BULLET_W = 5;
-  var BULLET_H = 20;
+  var BULLET_W = 3;
+  var BULLET_H = 16;
   var BULLET_SPEED = 900;   // px / sec, upward
 
   var BASE_SPEED = 150;     // world scroll speed at start (px / sec)
@@ -156,6 +156,7 @@
 
       shake: 0,
       flash: 0,
+      muzzle: 0,            // decays after each volley to light the front rank
       restartLock: 0        // stops the death-click from instantly restarting
     };
   }
@@ -488,6 +489,7 @@
     if (state.restartLock > 0) state.restartLock -= dt;
     if (state.shake > 0) state.shake = Math.max(0, state.shake - dt * 3.2);
     if (state.flash > 0) state.flash = Math.max(0, state.flash - dt * 2.6);
+    if (state.muzzle > 0) state.muzzle = Math.max(0, state.muzzle - dt);
     updateParticles(dt);
     updateFloaters(dt);
 
@@ -525,16 +527,19 @@
 
   function fireVolley() {
     var n = streamCount(state.count);
-    var spread = PLAYER_R * 1.15;
     var dmg = bulletDamage(state.count);
+    // Tracers leave from the rifles of the front rank rather than from a
+    // point, so a wide squad visibly puts out a wide wall of fire.
+    var span = FRONT_RANK.length - 1;
     for (var i = 0; i < n; i++) {
-      var t = n === 1 ? 0 : (i / (n - 1)) * 2 - 1; // -1 .. 1
+      var slot = FRONT_RANK[n === 1 ? (span / 2) | 0 : Math.round((i / (n - 1)) * span)];
       state.bullets.push({
-        x: state.px + t * spread,
-        y: PLAYER_Y - PLAYER_R,
+        x: state.px + slot.x + 4.3,
+        y: PLAYER_Y + slot.y - 12,
         dmg: dmg
       });
     }
+    state.muzzle = 0.055;
   }
 
   function updateBullets(dt) {
@@ -688,7 +693,7 @@
     drawGates();
     drawEnemies();
     drawBullets();
-    drawPlayer();
+    drawSquad();
     drawParticles();
     drawFloaters();
 
@@ -737,18 +742,130 @@
     ctx.fillRect(0, H - 6, W, 2);
   }
 
-  function roundRect(x, y, w, h, r) {
+  function roundRectOn(g, x, y, w, h, r) {
+    g.beginPath();
+    g.moveTo(x + r, y);
+    g.lineTo(x + w - r, y);
+    g.quadraticCurveTo(x + w, y, x + w, y + r);
+    g.lineTo(x + w, y + h - r);
+    g.quadraticCurveTo(x + w, y + h, x + w - r, y + h);
+    g.lineTo(x + r, y + h);
+    g.quadraticCurveTo(x, y + h, x, y + h - r);
+    g.lineTo(x, y + r);
+    g.quadraticCurveTo(x, y, x + r, y);
+    g.closePath();
+  }
+
+  function roundRect(x, y, w, h, r) { roundRectOn(ctx, x, y, w, h, r); }
+
+  // -------------------------------------------------------------------
+  // Troops
+  //
+  // The squad and the enemy blocks are drawn as crowds of little soldiers
+  // rather than a numbered circle and a numbered box. Nothing external can
+  // be loaded, so one soldier is drawn once into an offscreen canvas per
+  // palette at 3x and blitted per unit — that keeps a hundred-odd figures
+  // on screen cheap, and the drawn crowd caps out long before the counter
+  // does, with the number carried on a chip alongside.
+  // -------------------------------------------------------------------
+  var SPRITE_W = 13;
+  var SPRITE_H = 18;
+  var SPRITE_SS = 3;          // supersample so the blit stays crisp on HiDPI
+  var MAX_UNITS = 48;         // most soldiers ever drawn for the squad
+  var MAX_FOES = 15;          // most drawn per enemy block
+
+  function makeSoldierSprite(coat, helmet, limb, face) {
+    var c = document.createElement("canvas");
+    c.width = SPRITE_W * SPRITE_SS;
+    c.height = SPRITE_H * SPRITE_SS;
+    var g = c.getContext("2d");
+    g.scale(SPRITE_SS, SPRITE_SS);
+
+    g.fillStyle = limb;                       // legs
+    g.fillRect(4.1, 12, 2.2, 5.4);
+    g.fillRect(7, 12, 2.2, 5.4);
+
+    g.fillStyle = coat;                       // torso
+    roundRectOn(g, 3.1, 5.6, 6.8, 7.4, 2.2);
+    g.fill();
+
+    g.fillStyle = limb;                       // arms
+    g.fillRect(2.1, 7.2, 1.7, 4.4);
+    g.fillRect(9.2, 7.2, 1.7, 4.4);
+
+    g.strokeStyle = "#161b28";                // rifle held across the chest
+    g.lineWidth = 1.3;
+    g.beginPath();
+    g.moveTo(2.4, 9.8);
+    g.lineTo(10.8, 6.9);
+    g.stroke();
+
+    g.fillStyle = face;                       // head
+    g.beginPath();
+    g.arc(6.5, 4.2, 2.5, 0, Math.PI * 2);
+    g.fill();
+
+    g.fillStyle = helmet;                     // helmet
+    g.beginPath();
+    g.arc(6.5, 4, 3, Math.PI, 0);
+    g.lineTo(9.5, 4.9);
+    g.lineTo(3.5, 4.9);
+    g.closePath();
+    g.fill();
+
+    return c;
+  }
+
+  var allySprite = makeSoldierSprite("#3f8bff", "#dbe9ff", "#24406f", "#f0c9a0");
+  var foeSprite = makeSoldierSprite("#e33b52", "#ffd9de", "#7d1526", "#d9a184");
+  var flashSprite = makeSoldierSprite("#ffffff", "#ffffff", "#ffffff", "#ffffff");
+
+  // Formation slots, front rank first so the crowd reads as a mass with a
+  // broad firing line. Slot jitter is derived from the index, not random, so
+  // a soldier does not hop to a new spot every frame.
+  var FORMATION = (function () {
+    var ranks = [5, 7, 8, 8, 8, 6, 4, 2];
+    var out = [], r, k, n, i = 0;
+    for (r = 0; r < ranks.length; r++) {
+      n = ranks[r];
+      for (k = 0; k < n; k++) {
+        out.push({
+          x: (k - (n - 1) / 2) * 14.5 + (((i * 37) % 7) - 3) * 0.45,
+          y: -r * 12.5 + (((i * 53) % 5) - 2) * 0.4,
+          phase: (i * 0.83) % (Math.PI * 2),
+          front: r === 0
+        });
+        i++;
+      }
+    }
+    return out;
+  })();
+
+  var FRONT_RANK = FORMATION.filter(function (f) { return f.front; });
+
+  function drawUnit(sprite, cx, footY) {
+    ctx.drawImage(sprite, cx - SPRITE_W / 2, footY - SPRITE_H, SPRITE_W, SPRITE_H);
+  }
+
+  function drawUnitShadow(cx, footY) {
     ctx.beginPath();
-    ctx.moveTo(x + r, y);
-    ctx.lineTo(x + w - r, y);
-    ctx.quadraticCurveTo(x + w, y, x + w, y + r);
-    ctx.lineTo(x + w, y + h - r);
-    ctx.quadraticCurveTo(x + w, y + h, x + w - r, y + h);
-    ctx.lineTo(x + r, y + h);
-    ctx.quadraticCurveTo(x, y + h, x, y + h - r);
-    ctx.lineTo(x, y + r);
-    ctx.quadraticCurveTo(x, y, x + r, y);
-    ctx.closePath();
+    ctx.ellipse(cx, footY - 1, 5, 1.9, 0, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  // A pill carrying the exact number, since the crowd saturates well before
+  // the counter does.
+  function drawCountChip(text, cx, cy, tint) {
+    ctx.font = "800 19px 'Segoe UI', Roboto, Arial, sans-serif";
+    var w = Math.max(38, ctx.measureText(text).width + 18);
+    ctx.fillStyle = "rgba(8,12,22,0.82)";
+    roundRect(cx - w / 2, cy - 12, w, 24, 12);
+    ctx.fill();
+    ctx.lineWidth = 1.5;
+    ctx.strokeStyle = tint;
+    ctx.stroke();
+    ctx.fillStyle = "#ffffff";
+    ctx.fillText(text, cx, cy + 1);
   }
 
   function drawGates() {
@@ -778,10 +895,23 @@
       ctx.strokeStyle = good ? "rgba(90,255,180,0.85)" : "rgba(255,110,150,0.85)";
       ctx.stroke();
 
+      // Posts and a lintel, so the gate reads as a doorway the squad runs
+      // through rather than a label floating on the road.
+      var post = good ? "rgba(110,255,190,0.92)" : "rgba(255,130,165,0.92)";
+      ctx.fillStyle = post;
+      ctx.shadowColor = post;
+      ctx.shadowBlur = 14;
+      roundRect(x - 3, g.y - 5, 7, GATE_H + 10, 3.5);
+      ctx.fill();
+      roundRect(x + w - 4, g.y - 5, 7, GATE_H + 10, 3.5);
+      ctx.fill();
+      ctx.fillRect(x + 2, g.y - 5, w - 4, 3);
+      ctx.shadowBlur = 0;
+
       ctx.shadowColor = good ? "rgba(90,255,180,0.9)" : "rgba(255,110,150,0.9)";
       ctx.shadowBlur = 16;
       ctx.fillStyle = "#ffffff";
-      ctx.font = "700 34px 'Segoe UI', Roboto, Arial, sans-serif";
+      ctx.font = "800 36px 'Segoe UI', Roboto, Arial, sans-serif";
       ctx.fillText(opLabel(g.op), x + w / 2, g.y + GATE_H / 2 + 1);
       ctx.restore();
     }
@@ -791,94 +921,107 @@
     for (var i = 0; i < state.enemies.length; i++) {
       var e = state.enemies[i];
       var cx = laneCenter(e.lane);
-      var x = cx - ENEMY_W / 2;
+      var frac = clamp(e.hp / e.maxHp, 0, 1);
+      // The crowd thins out as the block takes damage, so how much fight is
+      // left in it is visible without reading the number.
+      var units = clamp(Math.ceil(frac * MAX_FOES), 1, MAX_FOES);
+      var j, row, ux, uy, bob;
 
-      ctx.save();
-      var fill = ctx.createLinearGradient(0, e.y, 0, e.y + ENEMY_H);
-      fill.addColorStop(0, "#ff4d63");
-      fill.addColorStop(1, "#a3162e");
-      ctx.fillStyle = fill;
-      ctx.shadowColor = "rgba(255,60,90,0.55)";
-      ctx.shadowBlur = 18;
-      roundRect(x, e.y, ENEMY_W, ENEMY_H, 8);
-      ctx.fill();
-      ctx.shadowBlur = 0;
-
-      ctx.lineWidth = 2;
-      ctx.strokeStyle = "rgba(255,190,200,0.75)";
-      ctx.stroke();
-
-      if (e.hit > 0) {
-        ctx.fillStyle = "rgba(255,255,255," + (e.hit * 0.55).toFixed(3) + ")";
-        roundRect(x, e.y, ENEMY_W, ENEMY_H, 8);
-        ctx.fill();
+      // Each rank is centred on its own width, so a crowd worn down to two
+      // stragglers still sits under its own bar instead of bunching left.
+      function slotX(idx) {
+        var r = (idx / 5) | 0;
+        var wide = Math.min(5, units - r * 5);
+        return cx + ((idx % 5) - (wide - 1) / 2) * 17;
       }
 
-      // HP bar.
-      var frac = clamp(e.hp / e.maxHp, 0, 1);
-      ctx.fillStyle = "rgba(0,0,0,0.45)";
-      ctx.fillRect(x + 8, e.y + ENEMY_H - 10, ENEMY_W - 16, 4);
-      ctx.fillStyle = "#ffd166";
-      ctx.fillRect(x + 8, e.y + ENEMY_H - 10, (ENEMY_W - 16) * frac, 4);
+      ctx.save();
+      ctx.fillStyle = "rgba(0,0,0,0.34)";
+      for (j = 0; j < units; j++) {
+        row = (j / 5) | 0;
+        drawUnitShadow(slotX(j), e.y + 24 + row * 15);
+      }
 
-      ctx.fillStyle = "#ffffff";
-      ctx.font = "700 26px 'Segoe UI', Roboto, Arial, sans-serif";
-      ctx.fillText(fmt(Math.max(0, e.hp)), cx, e.y + ENEMY_H / 2 - 4);
+      for (j = units - 1; j >= 0; j--) {
+        row = (j / 5) | 0;
+        bob = Math.sin(state.time * 9 + j * 0.9) * 1.1;
+        ux = slotX(j);
+        uy = e.y + 24 + row * 15 + bob;
+        drawUnit(foeSprite, ux, uy);
+        if (e.hit > 0) {
+          ctx.save();
+          ctx.globalAlpha = clamp(e.hit * 0.45, 0, 1);
+          drawUnit(flashSprite, ux, uy);
+          ctx.restore();
+        }
+      }
+
+      // Strength bar and the exact number, above the crowd.
+      var bw = ENEMY_W - 26;
+      ctx.fillStyle = "rgba(0,0,0,0.55)";
+      roundRect(cx - bw / 2, e.y + 5, bw, 5, 2.5);
+      ctx.fill();
+      ctx.fillStyle = "#ff5f76";
+      roundRect(cx - bw / 2, e.y + 5, Math.max(3, bw * frac), 5, 2.5);
+      ctx.fill();
+      drawCountChip(fmt(Math.max(0, e.hp)), cx, e.y - 11, "rgba(255,130,150,0.9)");
       ctx.restore();
     }
   }
 
   function drawBullets() {
     ctx.save();
-    ctx.shadowColor = "rgba(120,200,255,0.9)";
-    ctx.shadowBlur = 10;
+    ctx.shadowColor = "rgba(255,220,140,0.9)";
+    ctx.shadowBlur = 8;
     for (var i = 0; i < state.bullets.length; i++) {
       var b = state.bullets[i];
       var grd = ctx.createLinearGradient(0, b.y, 0, b.y + BULLET_H);
-      grd.addColorStop(0, "#eaf6ff");
-      grd.addColorStop(1, "rgba(90,170,255,0.15)");
+      grd.addColorStop(0, "#fff6d8");
+      grd.addColorStop(0.35, "#ffd166");
+      grd.addColorStop(1, "rgba(255,180,80,0)");
       ctx.fillStyle = grd;
       ctx.fillRect(b.x - BULLET_W / 2, b.y, BULLET_W, BULLET_H);
     }
     ctx.restore();
   }
 
-  function drawPlayer() {
+  function drawSquad() {
     var x = state.px;
     var y = PLAYER_Y;
+    var n = clamp(state.count, 1, MAX_UNITS);
+    var i, f, bob;
 
     ctx.save();
+    ctx.fillStyle = "rgba(0,0,0,0.34)";
+    for (i = 0; i < n; i++) {
+      f = FORMATION[i];
+      drawUnitShadow(x + f.x, y + f.y);
+    }
 
-    // Muzzle glow beam.
-    var beam = ctx.createLinearGradient(0, y - 220, 0, y);
-    beam.addColorStop(0, "rgba(90,170,255,0)");
-    beam.addColorStop(1, "rgba(90,170,255,0.10)");
-    ctx.fillStyle = beam;
-    ctx.fillRect(x - PLAYER_R, y - 220, PLAYER_R * 2, 220);
+    // Back ranks first so the firing line overlaps them.
+    for (i = n - 1; i >= 0; i--) {
+      f = FORMATION[i];
+      bob = Math.sin(state.time * 11 + f.phase) * 1.1;
+      drawUnit(allySprite, x + f.x, y + f.y + bob);
+    }
 
-    // Body.
-    var grd = ctx.createRadialGradient(x - 8, y - 10, 4, x, y, PLAYER_R + 6);
-    grd.addColorStop(0, "#9fd4ff");
-    grd.addColorStop(0.55, "#3d8bff");
-    grd.addColorStop(1, "#17439c");
-    ctx.fillStyle = grd;
-    ctx.shadowColor = "rgba(70,140,255,0.8)";
-    ctx.shadowBlur = 24;
-    ctx.beginPath();
-    ctx.arc(x, y, PLAYER_R, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.shadowBlur = 0;
+    // Muzzle flashes, on the front rank only.
+    if (state.muzzle > 0) {
+      ctx.save();
+      ctx.globalAlpha = clamp(state.muzzle * 12, 0, 1) * 0.9;
+      ctx.fillStyle = "#ffe9a8";
+      ctx.shadowColor = "rgba(255,200,90,0.8)";
+      ctx.shadowBlur = 5;
+      for (i = 0; i < FRONT_RANK.length && i < n; i++) {
+        f = FRONT_RANK[i];
+        ctx.beginPath();
+        ctx.arc(x + f.x + 4.6, y + f.y - 11.4, 1.9, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.restore();
+    }
 
-    ctx.lineWidth = 3;
-    ctx.strokeStyle = "rgba(220,240,255,0.9)";
-    ctx.stroke();
-
-    // Counter.
-    var label = fmt(state.count);
-    var size = label.length >= 5 ? 17 : label.length >= 4 ? 20 : label.length >= 3 ? 24 : 27;
-    ctx.fillStyle = "#ffffff";
-    ctx.font = "800 " + size + "px 'Segoe UI', Roboto, Arial, sans-serif";
-    ctx.fillText(label, x, y + 1);
+    drawCountChip(fmt(state.count), x, y + 22, "rgba(150,200,255,0.9)");
     ctx.restore();
   }
 
