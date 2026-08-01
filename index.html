@@ -93,8 +93,8 @@
   var BULLET_SPEED = 900;   // px / sec, upward
 
   var BASE_SPEED = 150;     // world scroll speed at start (px / sec)
-  var MAX_SPEED = 340;
-  var SPEED_GROWTH = 5.5;   // px/sec added per second survived
+  var MAX_SPEED = 320;
+  var SPEED_GROWTH = 2.0;   // px/sec added per second survived
 
   var MAX_COUNT = 9999999;
 
@@ -244,14 +244,15 @@
     }
   }
 
-  // Enemies are sized against the squad's current firepower rather than the
-  // clock, expressed as "how many seconds of sustained fire to clear one".
-  // A small squad meets enemies it melts in half a second; a grown squad
-  // meets enemies that take a couple of seconds and demand good lane choices.
+  // Enemy size is expressed as "how many seconds of sustained fire to clear
+  // one", measured against the squad's own damage output. Keeping it a
+  // multiple of the squad's firepower means growing never leaves the player
+  // outgunned — so the difficulty itself rides on the clock, ramping across
+  // the first minute and a half rather than on how fast the counter climbs.
   function enemyToughness() {
-    var growth = Math.log(1 + state.count) / Math.log(1 + 250); // 0 at squad 1
-    var pressure = Math.min(0.4, state.time * 0.005);           // slow ramp
-    var secs = 0.42 + clamp(growth, 0, 1) * 1.25 + pressure;    // ~0.42s .. ~2.1s
+    var ramp = clamp(state.time / 90, 0, 1);                    // the real dial
+    var growth = clamp(Math.log(1 + state.count) / Math.log(1 + 250), 0, 1);
+    var secs = 0.32 + ramp * 1.15 + growth * 0.22;              // ~0.32s .. ~1.7s
 
     // Never ask for more sustained fire than the lane actually allows: as the
     // world speeds up an enemy crosses the screen faster, so cap the demand at
@@ -274,7 +275,7 @@
       var j = randInt(0, s);
       var t = lanes[s]; lanes[s] = lanes[j]; lanes[j] = t;
     }
-    var crowded = state.count >= 20 && state.time > 10;
+    var crowded = state.time > 40;
     var n = crowded && Math.random() < 0.5 ? 2 : 1;
     var share = 1 / n;
     for (var i = 0; i < n; i++) {
@@ -298,7 +299,7 @@
     else spawnEnemyRow();
     state.waves++;
 
-    var gap = clamp(1.45 - state.time * 0.012, 0.62, 1.45);
+    var gap = clamp(1.7 - state.time * 0.008, 0.75, 1.7);
     state.spawnTimer = gap * rand(0.85, 1.2);
   }
 
@@ -483,19 +484,18 @@
     g.taken = true;
     g.pop = 1;
     var before = state.count;
-    state.count = applyOp(state.count, g.op);
-    var good = state.count >= before;
+    // A bad gate costs the squad dearly but never ends the run outright —
+    // walking into a -20 at squad 6 should hurt, not be an instant loss.
+    state.count = Math.max(1, applyOp(state.count, g.op));
+    // Read the colour off the gate, not the result — the floor above can make
+    // a -20 taken at squad 1 look like it changed nothing.
+    var good = opIsGood(g.op);
     var color = good ? "#63f5a6" : "#ff6b8a";
 
     floatText(state.px, PLAYER_Y - PLAYER_R - 18, opLabel(g.op), color);
     burst(state.px, PLAYER_Y, color, 18, 1);
     state.flash = Math.max(state.flash, good ? 0.45 : 0.6);
     state.shake = Math.min(1, state.shake + 0.25);
-
-    if (state.count <= 0) {
-      state.count = 0;
-      endGame();
-    }
   }
 
   function updateEnemies(dt, speed) {
