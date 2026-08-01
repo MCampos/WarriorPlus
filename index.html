@@ -64,7 +64,7 @@
   <div id="wrap">
     <canvas id="game" width="480" height="800" tabindex="0" aria-label="Lane runner game board"></canvas>
   </div>
-  <div id="hint"><b>&larr;</b> / <b>&rarr;</b> or <b>A</b> / <b>D</b> to switch lanes &nbsp;•&nbsp; click canvas to restart</div>
+  <div id="hint">Drag across the lanes, or <b>&larr;</b> / <b>&rarr;</b> &nbsp;•&nbsp; click to restart</div>
 
 <script>
 (function () {
@@ -217,7 +217,10 @@
     return clamp(Math.floor(n), 0, MAX_COUNT);
   }
 
-  function spawnGateRow() {
+  // `noPenalties` is set while enemies are on screen: a gate is a choice, not
+  // a trap, and halving the squad mid-fight is how a winnable board turns into
+  // an unwinnable one. Real choices are offered when the screen is clear.
+  function spawnGateRow(noPenalties) {
     // Every lane gets a gate so the player always makes a choice,
     // and at least one of them is guaranteed to be a good one.
     var ops = [];
@@ -225,7 +228,11 @@
     var i, op, tries;
     for (i = 0; i < LANES; i++) {
       tries = 0;
-      do { op = makeGateOp(); tries++; } while (used[opLabel(op)] && tries < 20);
+      do {
+        op = makeGateOp();
+        tries++;
+      } while ((used[opLabel(op)] || (noPenalties && !opIsGood(op))) && tries < 40);
+      if (noPenalties && !opIsGood(op)) op = { kind: "add", value: pick([5, 10, 15]) };
       used[opLabel(op)] = true;
       ops.push(op);
     }
@@ -261,10 +268,53 @@
     return Math.min(secs, travel * 0.55);
   }
 
-  // `share` splits the row's budget when several enemies land together —
-  // the squad can only point its guns down one lane at a time.
-  function enemyHp(share) {
-    var hp = playerDps(state.count) * enemyToughness() * share * rand(0.8, 1.2);
+  // The squad can shrink at any moment by walking into a penalty gate that is
+  // already falling. Enemy HP is fixed when it spawns, so a halved squad
+  // doubles the time every live enemy takes — size everything against the
+  // weakest the squad could legally become, and a choice the player is still
+  // free to make can never strand them with a wall they cannot shoot down.
+  function worstCaseCount() {
+    var rows = {}, i, g, key;
+    for (i = 0; i < state.gates.length; i++) {
+      g = state.gates[i];
+      if (g.taken) continue;
+      key = Math.round(g.y / 10);        // gates of one row share a y
+      if (!rows[key]) rows[key] = [];
+      rows[key].push(g.op);
+    }
+    var n = state.count;
+    for (key in rows) {
+      if (!rows.hasOwnProperty(key)) continue;
+      var ops = rows[key], worst = n;    // the player may also dodge the row
+      for (i = 0; i < ops.length; i++) {
+        worst = Math.min(worst, Math.max(1, applyOp(n, ops[i])));
+      }
+      n = worst;
+    }
+    return Math.max(1, n);
+  }
+
+  function worstCaseDps() {
+    return playerDps(worstCaseCount());
+  }
+
+  // Seconds of sustained fire still owed to enemies already on screen. The
+  // guns only point down one lane at a time, so this is work that has to
+  // happen before anything spawned now can be shot at.
+  function pendingFireSeconds() {
+    var total = 0;
+    for (var i = 0; i < state.enemies.length; i++) total += state.enemies[i].hp;
+    return total / worstCaseDps();
+  }
+
+  // Every extra body on screen costs a lane change to reach, and the guns are
+  // pointed elsewhere while the squad slides across.
+  function switchingOverhead(extra) {
+    return 0.18 * extra;
+  }
+
+  function enemyHp(secs, share) {
+    var hp = worstCaseDps() * secs * share * rand(0.8, 1.2);
     return Math.max(2, Math.round(hp));
   }
 
@@ -277,12 +327,22 @@
     }
     var crowded = state.time > 40;
     var n = crowded && Math.random() < 0.5 ? 2 : 1;
+
+    // The toughness figure is a budget for everything the player has to shoot
+    // at once, not for each wave in isolation. Waves overlap, so subtract the
+    // work already in flight — otherwise two clearable rows stack into a pile
+    // that cannot be cleared however well it is played.
+    var budget = enemyToughness()
+      - pendingFireSeconds()
+      - switchingOverhead(state.enemies.length + n - 1);
+    if (budget < 0.22) return;   // no room this wave; let the screen drain
+
     var share = 1 / n;
     for (var i = 0; i < n; i++) {
       state.enemies.push({
         lane: lanes[i],
         y: -ENEMY_H - i * 4,
-        hp: enemyHp(share),
+        hp: enemyHp(budget, share),
         maxHp: 0,
         hit: 0,
         dead: false
@@ -294,9 +354,14 @@
 
   function spawnWave() {
     // Open with a gate row so the squad gets a boost before the first fight,
-    // then alternate-ish between gate rows and enemy rows.
-    if (state.waves === 0 || Math.random() < 0.42) spawnGateRow();
-    else spawnEnemyRow();
+    // then alternate-ish between gate rows and enemy rows. When the screen
+    // already owes a lot of shooting, send gates instead of more enemies.
+    var loaded = pendingFireSeconds() > enemyToughness() * 0.55;
+    if (state.waves === 0 || loaded || Math.random() < 0.42) {
+      spawnGateRow(state.enemies.length > 0);
+    } else {
+      spawnEnemyRow();
+    }
     state.waves++;
 
     var gap = clamp(1.7 - state.time * 0.008, 0.75, 1.7);
@@ -350,23 +415,66 @@
   window.addEventListener("keydown", onKeyDown, { passive: false });
   canvas.focus();
 
-  function handlePointer(e) {
+  // Drag steering: the squad follows the finger across the lanes, so a player
+  // can hold a lane, slide to the next and slide back without lifting off.
+  // Touching a lane picks it outright rather than nudging one step, which is
+  // what a finger already on the glass expects.
+  var dragging = false;
+
+  function laneUnderPointer(clientX) {
+    var rect = canvas.getBoundingClientRect();
+    var x = (clientX - rect.left) / rect.width;      // 0..1 across the board
+    return clamp(Math.floor(x * LANES), 0, LANES - 1);
+  }
+
+  function onPointerDown(e) {
     canvas.focus();
     if (state.gameOver) {
       if (state.restartLock <= 0) restart();
       return;
     }
-    // Bonus: tap the left/right half of the board to steer on touch devices.
-    var rect = canvas.getBoundingClientRect();
-    var cx = (e.touches ? e.touches[0].clientX : e.clientX) - rect.left;
-    moveLane(cx < rect.width / 2 ? -1 : 1);
+    dragging = true;
+    if (canvas.setPointerCapture && e.pointerId !== undefined) {
+      canvas.setPointerCapture(e.pointerId);
+    }
+    state.lane = laneUnderPointer(e.clientX);
+    if (e.preventDefault) e.preventDefault();
   }
 
-  canvas.addEventListener("mousedown", handlePointer);
-  canvas.addEventListener("touchstart", function (e) {
-    handlePointer(e);
-    e.preventDefault();
-  }, { passive: false });
+  function onPointerMove(e) {
+    if (!dragging || !state.running) return;
+    state.lane = laneUnderPointer(e.clientX);
+    if (e.preventDefault) e.preventDefault();
+  }
+
+  function onPointerUp(e) {
+    dragging = false;
+    if (canvas.releasePointerCapture && e.pointerId !== undefined &&
+        canvas.hasPointerCapture && canvas.hasPointerCapture(e.pointerId)) {
+      canvas.releasePointerCapture(e.pointerId);
+    }
+  }
+
+  if (window.PointerEvent) {
+    canvas.addEventListener("pointerdown", onPointerDown);
+    canvas.addEventListener("pointermove", onPointerMove);
+    canvas.addEventListener("pointerup", onPointerUp);
+    canvas.addEventListener("pointercancel", onPointerUp);
+  } else {
+    // Older mobile browsers without Pointer Events still get drag steering.
+    canvas.addEventListener("mousedown", onPointerDown);
+    canvas.addEventListener("mousemove", onPointerMove);
+    window.addEventListener("mouseup", onPointerUp);
+    canvas.addEventListener("touchstart", function (e) {
+      onPointerDown(e.changedTouches[0]);
+      e.preventDefault();
+    }, { passive: false });
+    canvas.addEventListener("touchmove", function (e) {
+      onPointerMove(e.changedTouches[0]);
+      e.preventDefault();
+    }, { passive: false });
+    canvas.addEventListener("touchend", onPointerUp);
+  }
 
   function restart() {
     state = newState();
